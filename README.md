@@ -2,6 +2,8 @@
 
 Run the whole Yugo backend with Docker Compose.
 
+[Yugo overview](https://github.com/yugo-org) · [Architecture](https://github.com/yugo-org#architecture) · [Run the platform](https://github.com/yugo-org/yugo-infra)
+
 ## Requirements
 
 Git, Docker with Compose, and OpenSSL.
