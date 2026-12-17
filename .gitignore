@@ -1,0 +1,5 @@
+.env
+mosquitto/config/passwd
+.DS_Store
+# service repositories cloned by setup.sh
+/yugo-*/

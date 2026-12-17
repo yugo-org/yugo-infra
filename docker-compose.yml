@@ -1,0 +1,390 @@
+services:
+  yugo-postgres:
+    image: postgis/postgis:16-3.4
+    container_name: yugo-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: yugodb
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      AUTH_DB_USERNAME: ${AUTH_DB_USERNAME}
+      AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD}
+      TOKEN_DB_USERNAME: ${TOKEN_DB_USERNAME}
+      TOKEN_DB_PASSWORD: ${TOKEN_DB_PASSWORD}
+      WALLET_DB_USERNAME: ${WALLET_DB_USERNAME}
+      WALLET_DB_PASSWORD: ${WALLET_DB_PASSWORD}
+      TRIP_DB_USERNAME: ${TRIP_DB_USERNAME}
+      TRIP_DB_PASSWORD: ${TRIP_DB_PASSWORD}
+      ROUTE_DB_USERNAME: ${ROUTE_DB_USERNAME}
+      ROUTE_DB_PASSWORD: ${ROUTE_DB_PASSWORD}
+      ROUTING_DB_USERNAME: ${ROUTING_DB_USERNAME}
+      ROUTING_DB_PASSWORD: ${ROUTING_DB_PASSWORD}
+      TRACKING_DB_USERNAME: ${TRACKING_DB_USERNAME}
+      TRACKING_DB_PASSWORD: ${TRACKING_DB_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d yugodb"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-db.sh:/docker-entrypoint-initdb.d/init-db.sh:ro
+      - ./init-db.sql:/opt/yugo/init-db.sql:ro
+    networks:
+      - yugo-net
+
+  yugo-redis:
+    image: redis:7-alpine
+    container_name: yugo-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    volumes:
+      - redis_data:/data
+    networks:
+      - yugo-net
+
+  yugo-vault:
+    profiles: [vault]        # optional: initialise and unseal it yourself, then set VAULT_ENABLED=true
+    image: hashicorp/vault:1.18
+    container_name: yugo-vault
+    user: "0:0"
+    restart: unless-stopped
+    command: ["sh", "-lc", "chown -R vault:vault /vault/data && exec vault server -config=/vault/config/vault.hcl"]
+    cap_add:
+      - IPC_LOCK
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8202/v1/sys/health >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    volumes:
+      - ./yugo-token/vault-config.hcl:/vault/config/vault.hcl:ro
+      - vault_data:/vault/data
+    networks:
+      - yugo-net
+
+  yugo-eureka:
+    build:
+      context: .
+      dockerfile: yugo-eureka/Dockerfile
+    container_name: yugo-eureka
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      EUREKA_USER: ${EUREKA_USER}
+      EUREKA_PASSWORD: ${EUREKA_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8761/actuator/health | grep -q '\"status\":\"UP\"'"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - yugo-net
+
+  yugo-gateway:
+    build:
+      context: .
+      dockerfile: yugo-gateway/Dockerfile
+    container_name: yugo-gateway
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      EUREKA_CLIENT_SERVICE_URL_DEFAULTZONE: http://${EUREKA_USER}:${EUREKA_PASSWORD}@yugo-eureka:8761/eureka/
+      JWT_SECRET: ${JWT_SECRET}
+      ALLOWED_ORIGIN: ${ALLOWED_ORIGIN}
+      REDIS_HOST: yugo-redis
+      REDIS_PORT: 6379
+    depends_on:
+      yugo-redis:
+        condition: service_healthy
+      yugo-eureka:
+        condition: service_healthy
+    ports:
+      - "8099:8080"
+    networks:
+      - yugo-net
+
+  yugo-analytics:
+    build:
+      context: .
+      dockerfile: yugo-analytics/Dockerfile
+    container_name: yugo-analytics
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      AUTH_SERVICE_URL: http://yugo-auth:8081
+      WALLET_SERVICE_URL: http://yugo-wallet:8082
+      TRIP_SERVICE_URL: http://yugo-trip:8083
+      TOKEN_SERVICE_URL: http://yugo-token:8084
+      ROUTE_SERVICE_URL: http://yugo-route:8086
+      EUREKA_USER: ${EUREKA_USER}
+      EUREKA_PASSWORD: ${EUREKA_PASSWORD}
+      EUREKA_HOST: yugo-eureka
+    depends_on:
+      yugo-eureka:
+        condition: service_healthy
+    networks:
+      - yugo-net
+
+  yugo-auth:
+    build:
+      context: .
+      dockerfile: yugo-auth/Dockerfile
+    container_name: yugo-auth
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      DB_URL: jdbc:postgresql://yugo-postgres:5432/yugodb?currentSchema=yugo_auth,public
+      DB_USERNAME: ${AUTH_DB_USERNAME}
+      DB_PASSWORD: ${AUTH_DB_PASSWORD}
+      REDIS_HOST: yugo-redis
+      REDIS_PORT: 6379
+      EUREKA_CLIENT_SERVICE_URL_DEFAULTZONE: http://${EUREKA_USER}:${EUREKA_PASSWORD}@yugo-eureka:8761/eureka/
+      JWT_SECRET: ${JWT_SECRET}
+      S3_BUCKET_NAME: ${S3_BUCKET_NAME}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      S3_REGION: ${S3_REGION}
+      S3_ENDPOINT: ${S3_ENDPOINT}
+    depends_on:
+      yugo-postgres:
+        condition: service_healthy
+      yugo-redis:
+        condition: service_healthy
+      yugo-eureka:
+        condition: service_healthy
+    networks:
+      - yugo-net
+
+  yugo-token:
+    build:
+      context: .
+      dockerfile: yugo-token/Dockerfile
+    container_name: yugo-token
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      DB_URL: jdbc:postgresql://yugo-postgres:5432/yugodb?currentSchema=yugo_token,public
+      DB_USERNAME: ${TOKEN_DB_USERNAME}
+      DB_PASSWORD: ${TOKEN_DB_PASSWORD}
+      REDIS_HOST: yugo-redis
+      REDIS_PORT: 6379
+      VAULT_ENABLED: ${VAULT_ENABLED:-false}
+      SPRING_CLOUD_VAULT_URI: ${VAULT_URI:-http://yugo-vault:8202}
+      SPRING_CLOUD_VAULT_TOKEN: ${VAULT_TOKEN:-}
+      EUREKA_CLIENT_SERVICE_URL_DEFAULTZONE: http://${EUREKA_USER}:${EUREKA_PASSWORD}@yugo-eureka:8761/eureka/
+      JWT_SECRET: ${JWT_SECRET}
+      QR_PRIVATE_KEY: /app/keys/qr/qr-private.pem
+      QR_PUBLIC_KEY_PATH: /app/keys/qr/qr-public.pem
+    volumes:
+      - ./yugo-token/src/main/resources/keys/qr:/app/keys/qr:ro
+    depends_on:
+      yugo-postgres:
+        condition: service_healthy
+      yugo-redis:
+        condition: service_healthy
+      yugo-eureka:
+        condition: service_healthy
+    networks:
+      - yugo-net
+
+  yugo-wallet:
+    build:
+      context: .
+      dockerfile: yugo-wallet/Dockerfile
+    container_name: yugo-wallet
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      DB_URL: jdbc:postgresql://yugo-postgres:5432/yugodb?currentSchema=yugo_wallet,public
+      DB_USERNAME: ${WALLET_DB_USERNAME}
+      DB_PASSWORD: ${WALLET_DB_PASSWORD}
+      REDIS_HOST: yugo-redis
+      REDIS_PORT: 6379
+      EUREKA_CLIENT_SERVICE_URL_DEFAULTZONE: http://${EUREKA_USER}:${EUREKA_PASSWORD}@yugo-eureka:8761/eureka/
+      JWT_SECRET: ${JWT_SECRET}
+      KHALTI_SECRET_KEY: ${KHALTI_SECRET_KEY}
+      KHALTI_CALLBACK_URL: ${KHALTI_CALLBACK_URL}
+    depends_on:
+      yugo-postgres:
+        condition: service_healthy
+      yugo-redis:
+        condition: service_healthy
+      yugo-eureka:
+        condition: service_healthy
+    networks:
+      - yugo-net
+
+  yugo-trip:
+    build:
+      context: .
+      dockerfile: yugo-trip/Dockerfile
+    container_name: yugo-trip
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      DB_URL: jdbc:postgresql://yugo-postgres:5432/yugodb?currentSchema=yugo_trip,public
+      DB_USERNAME: ${TRIP_DB_USERNAME}
+      DB_PASSWORD: ${TRIP_DB_PASSWORD}
+      REDIS_HOST: yugo-redis
+      REDIS_PORT: 6379
+      EUREKA_CLIENT_SERVICE_URL_DEFAULTZONE: http://${EUREKA_USER}:${EUREKA_PASSWORD}@yugo-eureka:8761/eureka/
+    depends_on:
+      yugo-postgres:
+        condition: service_healthy
+      yugo-redis:
+        condition: service_healthy
+      yugo-eureka:
+        condition: service_healthy
+    networks:
+      - yugo-net
+
+  yugo-route:
+    build:
+      context: .
+      dockerfile: yugo-route/Dockerfile
+    container_name: yugo-route
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      DB_URL: jdbc:postgresql://yugo-postgres:5432/yugodb?currentSchema=yugo_route,public
+      DB_USERNAME: ${ROUTE_DB_USERNAME}
+      DB_PASSWORD: ${ROUTE_DB_PASSWORD}
+      EUREKA_CLIENT_SERVICE_URL_DEFAULTZONE: http://${EUREKA_USER}:${EUREKA_PASSWORD}@yugo-eureka:8761/eureka/
+    depends_on:
+      yugo-postgres:
+        condition: service_healthy
+      yugo-eureka:
+        condition: service_healthy
+    networks:
+      - yugo-net
+
+  yugo-routing:
+    profiles: [routing]        # start only when: docker-compose --profile routing up
+    build:
+      context: .
+      dockerfile: yugo-journey-planner/Dockerfile
+    container_name: yugo-routing
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      DB_URL: jdbc:postgresql://yugo-postgres:5432/yugodb?currentSchema=yugo_routing,public
+      DB_USERNAME: ${ROUTING_DB_USERNAME}
+      DB_PASSWORD: ${ROUTING_DB_PASSWORD}
+      REDIS_HOST: yugo-redis
+      REDIS_PORT: 6379
+      EUREKA_CLIENT_SERVICE_URL_DEFAULTZONE: http://${EUREKA_USER}:${EUREKA_PASSWORD}@yugo-eureka:8761/eureka/
+      JWT_SECRET: ${JWT_SECRET}
+      YUGO_ML_URL: http://yugo-ml:8088
+    depends_on:
+      yugo-postgres:
+        condition: service_healthy
+      yugo-redis:
+        condition: service_healthy
+      yugo-eureka:
+        condition: service_healthy
+      yugo-ml:
+        condition: service_healthy
+    networks:
+      - yugo-net
+
+  yugo-tracking:
+    profiles: [tracking]     # docker-compose --profile tracking up
+    build:
+      context: .
+      dockerfile: yugo-tracking/Dockerfile
+    container_name: yugo-tracking
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      DB_URL: jdbc:postgresql://yugo-postgres:5432/yugodb?currentSchema=yugo_tracking,public
+      DB_USERNAME: ${TRACKING_DB_USERNAME}
+      DB_PASSWORD: ${TRACKING_DB_PASSWORD}
+      REDIS_HOST: yugo-redis
+      REDIS_PORT: 6379
+      MQTT_BROKER_URL: tcp://yugo-mqtt:1883
+      MQTT_USERNAME: ${MQTT_USERNAME}
+      MQTT_PASSWORD: ${MQTT_PASSWORD}
+      EUREKA_CLIENT_SERVICE_URL_DEFAULTZONE: http://${EUREKA_USER}:${EUREKA_PASSWORD}@yugo-eureka:8761/eureka/
+      JWT_SECRET: ${JWT_SECRET}
+    depends_on:
+      yugo-postgres:
+        condition: service_healthy
+      yugo-redis:
+        condition: service_healthy
+      yugo-eureka:
+        condition: service_healthy
+      yugo-mqtt:
+        condition: service_started
+    networks:
+      - yugo-net
+
+  yugo-mqtt:
+    profiles: [tracking]
+    image: eclipse-mosquitto:2
+    container_name: yugo-mqtt
+    restart: unless-stopped
+    volumes:
+      - ./mosquitto/config:/mosquitto/config:ro
+      - mosquitto_data:/mosquitto/data
+    networks:
+      - yugo-net
+
+  yugo-ml:
+    profiles: [routing]
+    build:
+      context: ./yugo-ml
+    container_name: yugo-ml
+    restart: unless-stopped
+    environment:
+      PORT: 8088
+      LOG_LEVEL: info
+      MODELS_DIR: /app/models
+      DATA_DIR: /app/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8088/health | grep -q 'UP'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - yugo-net
+
+volumes:
+  postgres_data:
+  redis_data:
+  vault_data:
+  mosquitto_data:
+
+networks:
+  yugo-net:
+    driver: bridge
